@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""HyperMorphic ResonanceZK | shaun Paul | SDRG research prototype.
+
+Python 3.10+, system libsodium >= 1.0.18 with Ristretto255, cryptography >= 41.
+On Debian/Ubuntu install libsodium-dev, then in a venv run
+    python -m pip install 'cryptography>=41'
+    python ResonanceZK.py demo
+    python ResonanceZK.py test
+    python ResonanceZK.py bench --rounds 7
+Use supported, patched dependencies. No network, files or trusted setup at run time.
+
+Specification
+-------------
+The private w = (unique asset serial, quantity) consists of two unsigned 32-bit
+words. A transfer consumes one note and creates one note. No splits or fees.
+Rotate each word right by public frame f, decompose little-endian in base 2^k,
+and send digit d to y = a*d mod p in F_p. This defines E_(g,f). I inverts a,
+rejects digits outside the image, reassembles and undoes the rotation. An edge
+i -> j adds omega(i,j) to f and applies E_new after I_old. Thus I(E(w))=w,
+and induction gives T_path(E_start(w))=E_end(w). Reversing a path cancels the
+skew edge increments. A-B-C-A adds 7 mod 32 even at the same base geometry.
+The frame is part of the lifted state. This is a designed finite connection.
+
+Exact criterion for eliminating private modular reductions in this family
+------------------------------------------------------------------------
+Put u_j = (2^j a mod p), S = sum_{j<k} u_j, m = floor(2^k a/p).
+Assume 0<a<p, p prime, 2^k<p and k(p-1)<Q. The canonical residue of a*d is
+affine in the k bits over the proof field iff S<p. Zero and singleton inputs
+force constant 0 and weights u_j. The all-ones input forces S<p since S<Q.
+Conversely every subset sum then lies in [0,p) and has the right residue.
+In fact S = popcount(m)*p + (2^k a mod p) - a. Sum the recurrence
+u_(j+1)=2u_j-p*t_j. The t_j are the successive binary digits of a/p,
+hence the k-bit expansion of m. Equivalently m=0, or m is a power of two
+and u_k<a. This is an exact local test. Historical novelty is unestablished.
+
+Protocol and trust boundary
+---------------------------
+C_l = y_l G + r_l H are independent Pedersen commitments in ONE proof group.
+B_i = b_i G + rho_i H are fresh bit commitments shared by ALL views. Prove
+knowledge of log_H(B_i) OR log_H(B_i-G) per bit, of log_H(C_l - sum u_i B_i)
+per row, and of log_G(owner), in parallel under one Fiat-Shamir challenge.
+Two accepting interactive transcripts with the same first messages and
+different challenges expose a changed branch per bit. Dividing response
+differences by challenge differences extracts its opening, each residual
+mask and the owner key. Substituting gives every C_l opening to the exact
+bounded row sum. Another inconsistent opening would give log_G(H).
+For a prescribed challenge the honest-verifier simulator samples responses
+and branch splits and reconstructs announcements as zP-cY. Fresh B_i are
+uniform. The noninteractive argument relies on the random-oracle heuristic.
+No formal composable proof or independent audit. One joint argument, linear
+size, no recursion. No equality of discrete logs in unrelated proof groups.
+The fields are application fields. No general foreign-field circuit compiler.
+
+Comparison result
+-----------------
+For this interface, keeping w permits exact classical simulation. Fix all
+random coins and the public job list. Induction on transport gives exactly
+the direct adaptive encoder's views. Both use the same policy byte, masks,
+statements, nonces and responses. Thus even the packet bytes coincide under
+this coupling. No proof-size advantage over direct adaptive encoding is
+possible here. This argument assumes the wallet has the original w.
+The fixed baseline chooses one optimal feasible workspace for all jobs.
+All methods must certify the same native chain endpoints. A cap of 0, 1 or
+2 allows fields up to 31, 769 or 65537 respectively. Caps are public job
+requirements supplied by the sender unless pinned by the receiver.
+
+Example run, Linux x86_64, Python 3.12.16, libsodium 1.0.18, cryptography
+50.0.0, seven timed rounds. P/V are median wallet and verifier milliseconds.
+Peaks are separate tracemalloc KiB. Views are mean microseconds per route.
+jobs mode       rows proof_B packet_B    P      V    peak_P peak_V  views
+   0 fixed        20    8896     9701  23.14  29.10    84.9   51.4   8.73
+   0 adaptive     20    8896     9701  23.04  29.41    84.8   51.4   8.32
+   0 rzk          20    8896     9701  23.06  29.21    84.9   51.4  14.77
+   4 fixed        84   10944    13801  35.03  39.57   120.9   71.7  33.58
+   4 adaptive     52    9920    11753  29.26  40.25   102.5   63.9  22.30
+   4 rzk          52    9920    11753  28.87  39.73   102.7   63.9  51.30
+  12 fixed       212   15040    22001  56.23  61.02   183.7  111.9  77.57
+  12 adaptive    116   11968    15857  40.95  78.81   139.4   96.0  50.08
+  12 rzk         116   11968    15857  41.73  77.99   137.4   96.0 104.57
+Cross-geometry transports averaged 6.21 to 9.27 us per edge. Repeated rows
+are cached in verification. Fewer rows need not imply faster verification.
+The switch penalty is a model parameter. Timings vary with the host.
+
+Assume hard discrete logs, independent generators via hash-to-group, fresh
+uniform secrets and nonces, SHA-512 as a domain-separated random oracle,
+collision-resistant history hashes, unforgeable Ed25519 signatures, pinned
+honest issuers, protected private handoff of openings and a serial, durable
+spent set in any deployment. Here finality is a locked in-memory simulator.
+Issuance sees w. Public keys, note references, routes, capabilities, frames,
+lengths and timing are public and linkable. Use only public workload inputs.
+Python has timing, memory and erasure limitations. No anonymity, consensus,
+rollback protection, network transport, post-quantum security or real funds.
+References include RFC 9496, RFC 8032, RFC 8235, Pedersen commitments and
+Cramer-Damgard-Schoenmakers OR composition. This wire format is experimental.
+"""
+import argparse
+import ctypes as ct
+import ctypes.util
+import hashlib
+import itertools
+import math
+import platform
+import secrets
+import statistics
+import threading
+import time
+import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import cryptography
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+Q = 2**252 + 27742317777372353535851937790883648493
+W, N, LIMIT = 32, 64, 32
+CAT = ((4, 31, 8), (8, 769, 193), (16, 65537, 32769))
+OMEGA = ((0, 1, -4), (-1, 0, 2), (4, -2, 0))
+SWITCH = 5
+MODES = ("fixed", "adaptive", "rzk")
+DOMAIN = b"ResonanceZK/1/ristretto255/SHA512/sim"
+ZERO = bytes(32)
+
+
+def need(ok, why="invalid input"):
+    if not ok:
+        raise ValueError(why)
+
+
+def digest(tag, *parts):
+    h = hashlib.sha512(DOMAIN)
+    for part in (tag, *parts):
+        h.update(len(part).to_bytes(4, "big"))
+        h.update(part)
+    return h.digest()
+
+
+def le(n):
+    return n.to_bytes(32, "little")
+
+
+def num(b):
+    return int.from_bytes(b, "little")
+
+
+def rnd():
+    return secrets.randbelow(Q)
+
+
+def key():
+    return 1 + secrets.randbelow(Q - 1)
+
+
+# Only fixed-size, checked byte strings cross the C boundary.
+name = ctypes.util.find_library("sodium")
+if not name:
+    raise SystemExit("Install system libsodium with Ristretto255 support.")
+lib = ct.CDLL(name)
+lib.sodium_version_string.restype = ct.c_char_p
+need(lib.sodium_init() >= 0, "sodium_init failed")
+
+
+def bind(symbol, n):
+    fn = getattr(lib, "crypto_" + symbol)
+    fn.argtypes = [ct.c_char_p] * n
+    fn.restype = ct.c_int
+    return fn
+
+
+valid = bind("core_ristretto255_is_valid_point", 1)
+plus = bind("core_ristretto255_add", 3)
+minus = bind("core_ristretto255_sub", 3)
+times = bind("scalarmult_ristretto255", 3)
+base = bind("scalarmult_ristretto255_base", 2)
+hashpoint = bind("core_ristretto255_from_hash", 2)
+
+
+def native(fn, *args):
+    size = 64 if fn is hashpoint else 32
+    need(all(type(x) is bytes and len(x) == size for x in args))
+    out = ct.create_string_buffer(32)
+    need(fn(out, *args) == 0, "group operation failed")
+    return out.raw
+
+
+def point(p):
+    need(type(p) is bytes and len(p) == 32 and num(p) < 2**255 - 19
+         and valid(p) == 1 and p != ZERO, "invalid public point")
+    return p
+
+
+G = point(native(base, le(1)))
+H = point(native(hashpoint, digest(b"generator/H")))
+need(H != G)
+
+
+def add(p, q):
+    return native(plus, p, q)
+
+
+def sub(p, q):
+    return native(minus, p, q)
+
+
+def mul(n, p=G):
+    n %= Q
+    if not n or p == ZERO:
+        return ZERO
+    return native(base, le(n)) if p == G else native(times, le(n), p)
+
+
+def commit(y, r):
+    # Avoid the zero-scalar shortcut on a secret bit or digit.
+    return point(add(sub(mul(y + 1), G), mul(r, H)))
+
+
+# Geometry, SafeGear and public workload scheduling.
+def liftable(k, p, a):
+    m, u = divmod(a << k, p)
+    return m == 0 or (m.bit_count() == 1 and u < a)
+
+
+def safe(k, p, a):
+    """Check the small catalogue and the no-alias certificate at startup."""
+    need(1 <= k <= W and W % k == 0 and 2**k < p <= 2**32)
+    need(all(p % d for d in range(2, math.isqrt(p) + 1)), "composite")
+    need(0 < a < p and k * (p - 1) < Q)
+    need(liftable(k, p, a), "unsafe lift")
+
+
+for spec in CAT:
+    safe(*spec)
+
+
+def width(g):
+    return N // CAT[g][0]
+
+
+def spec_for(view):
+    g, f = view
+    need(type(g) is int and 0 <= g < len(CAT) and type(f) is int and 0 <= f < W)
+    return CAT[g]
+
+
+def rotate(x, n):
+    n %= W
+    return ((x >> n) | (x << (W - n))) & (2**W - 1)
+
+
+def encode(w, view):
+    k, p, a = spec_for(view)
+    f = view[1]
+    need(len(w) == 2 and all(type(x) is int and 0 <= x < 2**W for x in w))
+    return tuple(a * ((rotate(x, f) >> j) & (2**k - 1)) % p
+                 for x in w for j in range(0, W, k))
+
+
+def invariant(y, view):
+    g, f = view
+    k, p, a = spec_for(view)
+    need(len(y) == width(g))
+    inv = pow(a, -1, p)
+    words = [0, 0]
+    for i, v in enumerate(y):
+        need(type(v) is int and 0 <= v < p, "noncanonical residue")
+        d = v * inv % p
+        need(d < 2**k, "outside digit image")
+        words[i * k // W] |= d << (i * k % W)
+    return tuple(rotate(x, -f) for x in words)
+
+
+def lift(path, f):
+    views = [(path[0], f)]
+    for i, j in zip(path, path[1:]):
+        f = (f + OMEGA[i][j]) % W
+        views.append((j, f))
+    return tuple(views)
+
+
+def transport(y, old, new):
+    """Admissible edge with the history-dependent frame update."""
+    spec_for(old)
+    spec_for(new)
+    need(lift((old[0], new[0]), old[1])[-1] == new, "wrong frame")
+    return encode(invariant(y, old), new)
+
+
+def rows(views):
+    """Sparse exact integer weights from canonical little-endian bit indices."""
+    for g, f in views:
+        k, p, a = CAT[g]
+        for t in (0, W):
+            for j in range(0, W, k):
+                yield tuple((t + (j + i + f) % W, (a << i) % p)
+                            for i in range(k))
+
+
+def cost(path):
+    return sum(map(width, path)) + SWITCH * sum(
+        i != j for i, j in zip(path, path[1:]))
+
+
+def plan(src, dst, caps, fixed=False):
+    """Each job needs a full fresh view in any field through its public cap.
+    Minimize limb count plus a model charge of five limb units per switch.
+    For fixed workspaces enumerate all feasible constant choices. Otherwise
+    retain the cheapest prefix per last geometry. Its suffix costs depend
+    only on that geometry, so induction proves optimality for free end frame.
+    The chain endpoints are mandatory for all three implementations.
+    """
+    need(len(caps) <= LIMIT and all(type(i) is int and 0 <= i < len(CAT)
+                                    for i in (src, dst, *caps)))
+    if fixed:
+        options = ((src,) + (i,) * len(caps) + (dst,)
+                   for i in range(min(caps, default=0) + 1))
+        return min(options, key=lambda p: (cost(p), p))
+    best = {src: (width(src), (src,))}
+    for menu in [range(c + 1) for c in caps] + [(dst,)]:
+        best = {j: min((s + width(j) + SWITCH * (i != j), path + (j,))
+                       for i, (s, path) in best.items()) for j in menu}
+    return best[dst][1]
+
+
+def evaluate(w, views, mode):
+    """Conventional baselines re-encode directly. rZK transports each view."""
+    y = encode(w, views[0])
+    output = list(y)
+    for old, new in zip(views, views[1:]):
+        y = transport(y, old, new) if mode == "rzk" else encode(w, new)
+        output.extend(y)
+    return tuple(output)
+
+
+# Joint Sigma proof. All points and scalars occupy 32 bytes.
+class Reader:
+    """Consume exactly the canonical wire grammar. No implicit reductions."""
+
+    def __init__(self, data):
+        need(type(data) is bytes)
+        self.data, self.pos = data, 0
+
+    def take(self, n):
+        i = self.pos
+        self.pos += n
+        need(self.pos <= len(self.data), "truncated")
+        return self.data[i:self.pos]
+
+    def points(self, n):
+        return tuple(point(self.take(32)) for _ in range(n))
+
+    def scalar(self):
+        n = num(self.take(32))
+        need(n < Q, "noncanonical scalar")
+        return n
+
+    def finish(self):
+        need(self.pos == len(self.data), "trailing bytes")
+
+
+def challenge(statement, bits, announcements):
+    return num(digest(b"joint/OR+links+owner", statement, b"".join(bits),
+                      b"".join(announcements))) % Q
+
+
+def recover(z, c, public, generator=H):
+    return sub(mul(z, generator), mul(c, public))
+
+
+def proof_size(m):
+    return 32 * (4 * N + 2 + m)
+
+
+def prove(statement, w, masks, sk, matrix):
+    """Make the first messages, hash once, then finish every response."""
+    values = [(x >> i) & 1 for x in w for i in range(W)]
+    rho = [rnd() for _ in range(N)]
+    bits = [commit(b, r) for b, r in zip(values, rho, strict=True)]
+    ann, states = [], []
+    for b, B in zip(values, bits):
+        k, e, z = rnd(), rnd(), rnd()
+        pair = [None, None]
+        pair[b] = mul(k, H)
+        pair[1 - b] = recover(z, e, (B, sub(B, G))[1 - b])
+        ann.extend(pair)
+        states.append((b, k, e, z))
+    secrets_ = [r - sum(a * rho[i] for i, a in row)
+                for r, row in zip(masks, matrix, strict=True)] + [sk]
+    nonces = [rnd() for _ in secrets_]
+    ann.extend(mul(k, H) for k in nonces[:-1])
+    ann.append(mul(nonces[-1]))
+    c = challenge(statement, bits, ann)
+    result = [*bits, le(c)]
+    for r, (b, k, e, z) in zip(rho, states):
+        real = (c - e) % Q
+        answer = (k + real * r) % Q
+        triple = (real, answer, z) if b == 0 else (e, z, answer)
+        result.extend(map(le, triple))
+    result.extend(le((k + c * x) % Q) for k, x in zip(nonces, secrets_))
+    return b"".join(result)
+
+
+def check_proof(statement, proof, cells, owner, matrix):
+    """Reconstruct every announcement, including both branches of each OR."""
+    need(len(proof) == proof_size(len(cells)))
+    rd = Reader(proof)
+    bits = rd.points(N)
+    c = rd.scalar()
+    ann = []
+    for B in bits:
+        e, z0, z1 = rd.scalar(), rd.scalar(), rd.scalar()
+        ann.extend((recover(z0, e, B), recover(z1, c - e, sub(B, G))))
+    projected = {}  # Per-proof cache shared by all three implementations.
+    for C, row in zip(cells, matrix, strict=True):
+        if row not in projected:
+            total = ZERO
+            for i, a in row:
+                total = add(total, mul(a, bits[i]))
+            projected[row] = total
+        residual = sub(C, projected[row])
+        ann.append(recover(rd.scalar(), c, residual))
+    ann.append(recover(rd.scalar(), c, owner, G))
+    rd.finish()
+    need(c == challenge(statement, bits, ann), "proof rejected")
+
+
+# Note = chain | frame | owner | history | native commitments | Ed25519.
+# Packet = source note | destination | policy | count | caps | recipient
+#          | all subsequent commitments | joint proof. Header integers are u8.
+@dataclass(frozen=True, repr=False)
+class Opening:
+    words: tuple
+    masks: tuple
+
+
+def note_len(g):
+    need(0 <= g < len(CAT), "unknown chain")
+    return 130 + 32 * width(g)
+
+
+def note_body(note, keys):
+    need(type(note) is bytes and note and len(note) == note_len(note[0]))
+    need(note[1] < W)
+    keys[note[0]].verify(note[-64:], digest(b"final", note[:-64]))
+    return note[:-64]
+
+
+def seal(values, masks):
+    return b"".join(commit(v, r) for v, r in zip(values, masks, strict=True))
+
+
+def send(note, opening, sk, dst, recipient, caps=(), mode="rzk"):
+    """Local wallet operation. Return public packet and private out-of-band data."""
+    need(mode in MODES and type(sk) is int and 0 < sk < Q)
+    need(type(note) is bytes and note and len(note) == note_len(note[0]))
+    src, f = note[:2]
+    need(f < W and mul(sk) == note[2:34], "wrong owner")
+    fixed = int(mode == "fixed")
+    views = lift(plan(src, dst, caps, fixed), f)
+    values = evaluate(opening.words, views, mode)
+    n = width(src)
+    need(seal(values[:n], opening.masks) == note[66:-64], "wrong opening")
+    fresh = tuple(rnd() for _ in values[n:])
+    msg = (note + bytes((dst, fixed, len(caps), *caps)) + point(recipient)
+           + seal(values[n:], fresh))
+    pi = prove(msg, opening.words, opening.masks + fresh, sk, rows(views))
+    return msg + pi, Opening(opening.words, fresh[-width(dst):])
+
+
+def inspect(packet, expected, keys, required_caps=None):
+    """Stateless verifier. Freshness additionally requires Bridge.accept."""
+    rd = Reader(packet)
+    need(packet and len(packet) <= 65536)
+    note = rd.take(note_len(packet[0]))
+    body = note_body(note, keys)
+    src, f = body[:2]
+    owner = point(body[2:34])
+    dst, fixed, count = rd.take(3)
+    need(dst == expected and fixed in (0, 1) and count <= LIMIT, "header")
+    caps = tuple(rd.take(count))
+    need(required_caps is None or caps == tuple(required_caps), "wrong workload")
+    path = plan(src, dst, caps, fixed)
+    views = lift(path, f)
+    recipient = point(rd.take(32))
+    cells = Reader(body[66:]).points(width(src))
+    cells += rd.points(sum(map(width, path[1:])))
+    msg = packet[:rd.pos]
+    pi = rd.take(proof_size(len(cells)))
+    rd.finish()
+    check_proof(msg, pi, cells, owner, rows(views))
+    history = digest(b"step", body[34:66], packet)[:32]
+    target = (bytes(views[-1]) + recipient + history
+              + b"".join(cells[-width(dst):]))
+    return digest(b"spent", body)[:32], target
+
+
+class Bridge:
+    """Trusted simulator with pinned keys, unique minting and serialized spends."""
+
+    def __init__(self):
+        self.signers = [Ed25519PrivateKey.generate() for _ in CAT]
+        self.keys = tuple(s.public_key() for s in self.signers)
+        self.lock = threading.Lock()
+        self.ids, self.roots, self.live, self.spent = set(), set(), set(), set()
+        self.log = {}
+
+    def _cert(self, body):
+        return body + self.signers[body[0]].sign(digest(b"final", body))
+
+    def mint(self, w, owner, chain=0):
+        with self.lock:
+            need(type(chain) is int and 0 <= chain < len(CAT))
+            y = encode(w, (chain, 0))
+            need(w[0] not in self.ids, "duplicate asset")
+            masks = tuple(rnd() for _ in y)
+            body = (bytes((chain, 0)) + point(owner) + secrets.token_bytes(32)
+                    + seal(y, masks))
+            note = self._cert(body)
+            self.ids.add(w[0])
+            self.roots.add(note)
+            self.live.add(digest(b"spent", body)[:32])
+            return note, Opening(tuple(w), masks)
+
+    def accept(self, packet, expected, required_caps=None):
+        nf, body = inspect(packet, expected, self.keys, required_caps)
+        with self.lock:
+            need(nf not in self.spent and nf in self.live, "spent or unknown")
+            note = self._cert(body)
+            self.live.remove(nf)
+            self.spent.add(nf)
+            self.log[body[34:66]] = packet
+            self.live.add(digest(b"spent", body)[:32])
+            return note
+
+    def audit(self, note):
+        """Walk signed ancestry, rechecking every proof through issuance."""
+        seen = set()
+        while note not in self.roots:
+            body = note_body(note, self.keys)
+            h = body[34:66]
+            need(h in self.log and h not in seen, "missing or cyclic history")
+            seen.add(h)
+            tx = self.log[h]
+            nf, target = inspect(tx, body[0], self.keys)
+            need(target == body and nf in self.spent, "history mismatch")
+            note = tx[:note_len(tx[0])]
+        return len(seen)
+
+
+def demo():
+    bridge, sk = Bridge(), key()
+    note, opening = bridge.mint((secrets.randbits(W), secrets.randbits(W)), mul(sk))
+    print("Trusted simulation. Private serial and quantity omitted.")
+    for dst, caps in ((1, (0, 1)), (2, (1, 2)), (0, (2, 0))):
+        new_sk = key()
+        path = plan(note[0], dst, caps)
+        tx, private = send(note, opening, sk, dst, mul(new_sk), caps)
+        note = bridge.accept(tx, dst, caps)
+        sk, opening = new_sk, private
+        k, p, _ = CAT[dst]
+        print(" -> ".join("ABC"[i] for i in path),
+              f"base={2**k} F_{p} frame={note[1]} packet={len(tx)} B")
+    need(note[1] == 7 and bridge.audit(note) == 3)
+    need(seal(encode(opening.words, (0, 7)), opening.masks) == note[66:-64])
+    print("3 transfers audited. Invariant recovered. Loop rotation = 7 bits.")
+
+
+def test():
+    """Functional rejection tests, algebra checks and limited privacy regressions."""
+    rejected = []
+
+    def reject(label, fn, *args):
+        try:
+            fn(*args)
+        except (ValueError, InvalidSignature):
+            rejected.append(label)
+            return
+        raise AssertionError("accepted " + label)
+
+    need(G.hex() == "e2f2ae0a6abc4e71a884a961c500515f"
+                    "58e30b6aa582dd8db6a65945e08d2d76")
+    need(add(G, mul(Q - 1)) == ZERO)
+    for k, p, a in CAT:
+        for t in range(1, p):
+            direct = sum((t << i) % p for i in range(k)) < p
+            need(liftable(k, p, t) == direct, "criterion")
+        weights = [(a << i) % p for i in range(k)]
+        for d in range(1 << k):
+            need(a * d % p == sum(v for i, v in enumerate(weights) if d >> i & 1))
+    reject("composite", safe, 4, 25, 2)
+    reject("aliased weights", safe, 4, 31, 3)
+    reject("negative", encode, (0, -1), (0, 0))
+    reject("invalid geometry", encode, (1, 2), (-1, 0))
+    reject("word overflow", encode, (2**W, 0), (1, 0))
+    reject("residue alias", invariant, (31,) * 16, (0, 0))
+    reject("outside image", invariant, (8 * 16 % 31,) * 16, (0, 0))
+    w = (0xD1B00291, 0xAB130377)
+    for f in range(W):
+        vs = lift((0, 1, 2, 0, 2, 1, 0), f)
+        need(vs[-1] == vs[0] and vs[3][1] == (f + 7) % W)
+        for pair in (w, (0, 2**W - 1), (2**W - 1, 0)):
+            bits = [(x >> i) & 1 for x in pair for i in range(W)]
+            expected = tuple(sum(bits[i] * a for i, a in row) for row in rows(vs))
+            need(evaluate(pair, vs, "rzk") == evaluate(pair, vs, "adaptive") == expected)
+    reject("wrong frame", transport, encode(w, (0, 0)), (0, 0), (1, 2))
+    for caps in itertools.product(range(3), repeat=4):
+        for src, dst in itertools.product(range(3), repeat=2):
+            paths = [(src, *mid, dst) for mid in
+                     itertools.product(*(range(c + 1) for c in caps))]
+            for fixed in (False, True):
+                feasible = [p for p in paths if not fixed or len(set(p[1:-1])) == 1]
+                need(plan(src, dst, caps, fixed) ==
+                     min(feasible, key=lambda p: (cost(p), p)))
+    print("PASS all catalogue multipliers and digits, 32 frames, 1458 planner cases")
+
+    b, sk, sk2 = Bridge(), key(), key()
+    pk = mul(sk2)
+    note, op = b.mint(w, mul(sk))
+    reject("duplicate mint", b.mint, w, pk)
+    reject("bad opening", send, note, Opening((0, 0), op.masks), sk, 2, pk)
+    reject("wrong owner", send, note, op, sk2, 2, pk)
+    tx, out = send(note, op, sk, 2, pk)
+    other, _ = send(note, op, sk, 1, pk)
+    repeat, _ = send(note, op, sk, 2, pk)
+    views = lift((0, 2), 0)
+    size = proof_size(width(0) + width(2))
+    msg, pi = tx[:-size], tx[-size:]
+    need(len(tx) == len(repeat) and msg[-128:] != repeat[-size-128:-size]
+         and pi[:32*N] != repeat[-size:][:32*N])
+    need(inspect(tx, 2, b.keys)[0] == inspect(other, 1, b.keys)[0])
+    reject("wrong destination", inspect, tx, 1, b.keys)
+    reject("omitted stage", b.accept, tx, 2, (1,))
+    reject("foreign authority", inspect, tx, 2, Bridge().keys)
+
+    def bad(label, data):
+        reject(label, inspect, data, 2, b.keys)
+
+    def replace_at(i, value):
+        return tx[:i] + value + tx[i + len(value):]
+
+    for i in (0, 1, 34, len(note)-1, len(note)+1, len(msg), len(tx)-1):
+        bad(f"change at {i}", replace_at(i, bytes([tx[i] ^ 1])))
+    bad("truncated", tx[:-1])
+    bad("extension", tx + b"x")
+    bad("recipient swap", replace_at(len(note) + 3, mul(sk)))
+    bad("malformed point", replace_at(len(msg) - 32, b"\xff" * 32))
+    bad("noncanonical point", replace_at(len(msg), le(num(pi[:32]) | 2**255)))
+    bad("noncanonical scalar", replace_at(len(msg) + N * 32, le(Q)))
+    bad("proof splice", msg + repeat[-size:])
+    bad("identity key", replace_at(len(note) + 3, ZERO))
+
+    # Recompute Fiat-Shamir from scratch, bypassing the wallet's local checks.
+    masks = op.masks + out.masks
+    for label, pair, x in (("substitution", (w[0] ^ 1, w[1]), sk),
+                           ("value change", (w[0], w[1] + 1), sk),
+                           ("unauthorized proof", w, sk2)):
+        bad(label, msg + prove(msg, pair, masks, x, rows(views)))
+    last = encode(w, views[-1])[-1]
+    for d in (1, CAT[2][1]):
+        forged = msg[:-32] + commit(last + d, masks[-1])
+        bad("false limb or modular alias", forged + prove(forged, w, masks, sk, rows(views)))
+    need(len(b.live) == 1 and not b.spent)
+    new = b.accept(tx, 2)
+    reject("replay", b.accept, tx, 2)
+    reject("double spend", b.accept, other, 1)
+    tx2, _ = send(new, out, sk2, 1, mul(sk), (2, 0, 1))
+    i = len(new) + 3 + 3 + 32
+    altered = tx2[:i] + mul(sk) + tx2[i+32:]
+    reject("intermediate substitution", b.accept, altered, 1)
+    final = b.accept(tx2, 1, (2, 0, 1))
+    need(b.audit(final) == 2)
+    b.log[new[34:66]] = repeat
+    reject("history substitution", b.audit, final)
+    b.log[new[34:66]] = tx
+    need(b.audit(final) == 2)
+    for mode in MODES:
+        lengths = []
+        for pair in ((0, 0), (2**W-1, 2**W-1)):
+            env = Bridge()
+            root, private = env.mint(pair, mul(sk))
+            packet, _ = send(root, private, sk, 2, pk, (0, 2, 2, 1), mode)
+            lengths.append(len(packet))
+            need(env.audit(env.accept(packet, 2)) == 1)
+        need(lengths[0] == lengths[1])
+    print(f"PASS {len(rejected)} rejection cases, histories and all three modes")
+    print("PASS fixed lengths and fresh commitments. No side-channel claim.")
+    race = Bridge()
+    root, private = race.mint(w, mul(sk))
+    candidates = [send(root, private, sk, d, pk)[0] for d in range(3)]
+
+    def settle(d):
+        try:
+            race.accept(candidates[d], d)
+            return 1
+        except ValueError as exc:
+            need(str(exc) == "spent or unknown")
+            return 0
+
+    with ThreadPoolExecutor(3) as pool:
+        need(sum(pool.map(settle, range(3))) == 1)
+    need(len(race.spent) == len(race.live) == 1)
+    env = Bridge()
+    root, private = env.mint(w, pk)
+    longest, _ = send(root, private, sk2, 0, pk, (0,) * LIMIT)
+    need(len(longest) == 43269 and env.audit(env.accept(longest, 0)) == 1)
+    print("PASS concurrent spends and maximum-length path")
+
+
+def micros(fn, count=200):
+    t = time.perf_counter_ns()
+    for _ in range(count):
+        fn()
+    return (time.perf_counter_ns() - t) / (1000 * count)
+
+
+def peak(fn):
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1] / 1024
+    finally:
+        tracemalloc.stop()
+
+
+def bench(rounds):
+    """Paired runs with rotated order. One warm-up and separate Python peaks.
+    Timings cover wallet packet construction and stateless verification including
+    source authentication. Exclude mint, ledger commit, network and native heap.
+    Test inputs and schedules are fixed. Cryptographic randomness stays fresh.
+    Repeated candidates never settle. Each view has N public weighted terms,
+    one equation per limb and no private division gates. No R1CS comparison.
+    """
+    need(rounds >= 1)
+    b, sk, pk = Bridge(), key(), mul(key())
+    w = (0x7A028D91, 0xB20F1973)
+    note, op = b.mint(w, mul(sk))
+    print(platform.python_version(), platform.system(), platform.machine(),
+          "libsodium", lib.sodium_version_string().decode(),
+          "cryptography", cryptography.__version__, "rounds", rounds)
+    print("jobs mode switches model rows proof_B packet_B prove_ms verify_ms "
+          "prove_KiB verify_KiB views_us")
+    for jobs in (0, 4, 12):
+        caps = (0, 2, 2, 1) * (jobs // 4)
+        times_by_mode = {m: ([], []) for m in MODES}
+
+        def build(m):
+            return send(note, op, sk, 2, pk, caps, m)[0]
+
+        for i in range(rounds + 1):
+            j = i % len(MODES)
+            for mode in MODES[j:] + MODES[:j]:
+                t0 = time.perf_counter_ns()
+                packet = build(mode)
+                t1 = time.perf_counter_ns()
+                inspect(packet, 2, b.keys)
+                t2 = time.perf_counter_ns()
+                if i:
+                    p, v = times_by_mode[mode]
+                    p.append((t1 - t0) / 1e6)
+                    v.append((t2 - t1) / 1e6)
+        for mode in MODES:
+            path = plan(0, 2, caps, mode == "fixed")
+            views = lift(path, 0)
+            packet = build(mode)
+            p, v = map(statistics.median, times_by_mode[mode])
+            m = sum(map(width, path))
+            switches = sum(a != b for a, b in zip(path, path[1:]))
+            pm = peak(lambda: build(mode))
+            vm = peak(lambda: inspect(packet, 2, b.keys))
+            us = micros(lambda: evaluate(w, views, mode))
+            print(jobs, mode, switches, cost(path), m, proof_size(m), len(packet),
+                  f"{p:.3f} {v:.3f} {pm:.1f} {vm:.1f} {us:.2f}", flush=True)
+    print("Mean microseconds per transport, including decode and encode")
+    for i, j in itertools.product(range(3), repeat=2):
+        src, dst = lift((i, j), 0)
+        y = encode(w, src)
+        print(f"{i}->{j}", f"{micros(lambda: transport(y, src, dst)):.2f}")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description="ResonanceZK research prototype")
+    cli.add_argument("mode", choices=("demo", "test", "bench"), nargs="?", default="demo")
+    cli.add_argument("--rounds", type=int, default=7)
+    args = cli.parse_args()
+    if args.mode == "bench":
+        bench(args.rounds)
+    elif args.mode == "test":
+        test()
+    else:
+        demo()
